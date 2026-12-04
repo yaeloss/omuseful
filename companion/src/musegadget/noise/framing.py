@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified by yaeloss for Omuseful: aggregate pending-assembly byte budget.
 
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ MAX_CHUNK_PAYLOAD = 65489
 MAX_PENDING_ASSEMBLIES = 16
 MAX_TOTAL_CHUNKS = 256
 MAX_ASSEMBLY_BYTES = 16 * 1024 * 1024
+MAX_PENDING_BYTES = MAX_ASSEMBLY_BYTES
 ASSEMBLY_TTL_SECONDS = 60
 
 
@@ -157,9 +159,35 @@ def encode_noise_frames(data: bytes, chunk_id: Optional[int] = None) -> list:
 
 
 class NoiseFrameDecoder:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_assembly_bytes: int = MAX_ASSEMBLY_BYTES,
+        max_pending_bytes: int = MAX_PENDING_BYTES,
+        max_pending_assemblies: int = MAX_PENDING_ASSEMBLIES,
+        assembly_ttl_seconds: float = ASSEMBLY_TTL_SECONDS,
+    ) -> None:
+        if max_assembly_bytes < 1:
+            raise ValueError("max_assembly_bytes must be positive")
+        if max_pending_bytes < 1:
+            raise ValueError("max_pending_bytes must be positive")
+        if max_assembly_bytes > max_pending_bytes:
+            raise ValueError("max_assembly_bytes cannot exceed max_pending_bytes")
+        if max_pending_assemblies < 1:
+            raise ValueError("max_pending_assemblies must be positive")
+        if assembly_ttl_seconds <= 0:
+            raise ValueError("assembly_ttl_seconds must be positive")
+        self._max_assembly_bytes = max_assembly_bytes
+        self._max_pending_bytes = max_pending_bytes
+        self._max_pending_assemblies = max_pending_assemblies
+        self._assembly_ttl_seconds = assembly_ttl_seconds
         self._pending: Dict[int, _Assembly] = {}
+        self._pending_bytes = 0
         self._poisoned = False
+
+    @property
+    def pending_bytes(self) -> int:
+        return self._pending_bytes
 
     def decode(self, frame_bytes: bytes) -> Optional[bytes]:
         if self._poisoned:
@@ -175,18 +203,19 @@ class NoiseFrameDecoder:
                 raise ValueError(
                     f"chunkIndex {frame.chunk_index} out of range [0, {frame.total_chunks})"
                 )
-            if len(frame.payload) > MAX_CHUNK_PAYLOAD:
+            payload_len = len(frame.payload)
+            if payload_len > MAX_CHUNK_PAYLOAD:
                 raise ValueError(
-                    f"payload too large for noise frame ({len(frame.payload)} bytes)"
+                    f"payload too large for noise frame ({payload_len} bytes)"
                 )
 
-            self._evict_expired()
+            now = time.monotonic()
+            self._evict_expired(now)
 
             assembly = self._pending.get(frame.chunk_id)
             if assembly is None:
-                if len(self._pending) >= MAX_PENDING_ASSEMBLIES:
+                if len(self._pending) >= self._max_pending_assemblies:
                     raise ValueError("too many pending noise frame assemblies")
-                now = time.time()
                 assembly = _Assembly(
                     chunks={},
                     total=frame.total_chunks,
@@ -197,40 +226,47 @@ class NoiseFrameDecoder:
                 self._pending[frame.chunk_id] = assembly
 
             if assembly.total != frame.total_chunks:
-                self._pending.pop(frame.chunk_id, None)
                 raise ValueError(
                     "inconsistent totalChunks for chunkId: "
                     f"expected {assembly.total}, got {frame.total_chunks}"
                 )
 
             if frame.chunk_index in assembly.chunks:
-                self._pending.pop(frame.chunk_id, None)
                 raise ValueError(f"duplicate chunkIndex {frame.chunk_index}")
 
-            assembly.last_updated = time.time()
-            assembly.total_bytes += len(frame.payload)
-            if assembly.total_bytes > MAX_ASSEMBLY_BYTES:
-                self._pending.pop(frame.chunk_id, None)
+            if assembly.total_bytes + payload_len > self._max_assembly_bytes:
                 raise ValueError("assembly exceeded byte budget")
 
+            if self._pending_bytes + payload_len > self._max_pending_bytes:
+                raise ValueError("pending noise assemblies exceeded byte budget")
+
+            assembly.last_updated = now
+            assembly.total_bytes += payload_len
+            self._pending_bytes += payload_len
             assembly.chunks[frame.chunk_index] = frame.payload
             if len(assembly.chunks) < assembly.total:
                 return None
 
             self._pending.pop(frame.chunk_id, None)
+            self._pending_bytes -= assembly.total_bytes
             if assembly.total == 1:
                 return assembly.chunks[0]
             return b"".join(assembly.chunks[i] for i in range(assembly.total))
         except Exception:
+            self._pending.clear()
+            self._pending_bytes = 0
             self._poisoned = True
             raise
 
-    def _evict_expired(self) -> None:
-        now = time.time()
+    def _evict_expired(self, now: Optional[float] = None) -> None:
+        if now is None:
+            now = time.monotonic()
         expired = [
             chunk_id
             for chunk_id, assembly in self._pending.items()
-            if now - assembly.created_at > ASSEMBLY_TTL_SECONDS
+            if now - assembly.created_at > self._assembly_ttl_seconds
         ]
         for chunk_id in expired:
-            self._pending.pop(chunk_id, None)
+            removed = self._pending.pop(chunk_id, None)
+            if removed is not None:
+                self._pending_bytes -= removed.total_bytes

@@ -15,10 +15,23 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.extensions.permessage_deflate import PerMessageDeflate
 from websockets.frames import CloseCode, Frame, Opcode
 
-from musegadget.link_client import DeviceDescription, LinkSession, Outcome
-from musegadget.noise import (
-    ApplicationResponse, NoiseXXInitiator, NoiseXXResponder, ServiceFrame, encode_noise_frames,
+from musegadget.link_client import (
+    MAX_INBOUND_MESSAGE,
+    MAX_NOISE_ASSEMBLY_BYTES,
+    MAX_NOISE_PENDING_BYTES,
+    DeviceDescription,
+    LinkSession,
+    Outcome,
 )
+from musegadget.noise import (
+    ApplicationResponse,
+    NoiseTransportFrame,
+    NoiseXXInitiator,
+    NoiseXXResponder,
+    ServiceFrame,
+    encode_noise_frames,
+)
+from musegadget.noise.framing import encode_noise_frame
 from musegadget.noise.transport import encode_response_envelope
 
 WS_LIMIT = 64 * 1024
@@ -172,5 +185,66 @@ def test_valid_noise_handshake_and_large_chunked_response_still_work(fragmented)
             assert response.kind == "response"
             assert response.value.status == 200
             assert response.value.body == body
+
+    asyncio.run(scenario())
+
+
+def test_handshake_configures_bounded_noise_assembly_budgets():
+    async def scenario():
+        async def endpoint(ws):
+            responder = NoiseXXResponder()
+            responder.initialize()
+            await ws.send(responder.read_message1_and_write_message2(await ws.recv()))
+            responder.read_message3(await ws.recv())
+            await ws.wait_closed()
+
+        async with _connection(endpoint) as (session, ws):
+            transport = await asyncio.wait_for(session._handshake(ws), 2)
+            assert transport._decoder._max_assembly_bytes == MAX_NOISE_ASSEMBLY_BYTES
+            assert transport._decoder._max_pending_bytes == MAX_NOISE_PENDING_BYTES
+            assert MAX_NOISE_ASSEMBLY_BYTES >= MAX_INBOUND_MESSAGE
+            assert MAX_NOISE_PENDING_BYTES <= 8 * 1024 * 1024
+
+    asyncio.run(scenario())
+
+
+def test_incomplete_noise_assemblies_are_capped_in_aggregate_over_websocket(monkeypatch):
+    from musegadget import link_client
+
+    # Keep the test fast while exercising the real WebSocket + Noise path:
+    # each assembly stays under the per-assembly cap, but three incomplete
+    # assemblies exceed the aggregate cap before any response completes.
+    monkeypatch.setattr(link_client, "MAX_NOISE_ASSEMBLY_BYTES", 80 * 1024)
+    monkeypatch.setattr(link_client, "MAX_NOISE_PENDING_BYTES", 150 * 1024)
+
+    async def scenario():
+        async def endpoint(ws):
+            responder = NoiseXXResponder()
+            responder.initialize()
+            await ws.send(responder.read_message1_and_write_message2(await ws.recv()))
+            responder.read_message3(await ws.recv())
+            send, _ = responder.split()
+            for chunk_id in range(1, 5):
+                plain = encode_noise_frame(
+                    NoiseTransportFrame(
+                        chunk_id=chunk_id,
+                        chunk_index=0,
+                        total_chunks=2,
+                        payload=b"x" * (60 * 1024),
+                    )
+                )
+                try:
+                    await ws.send(send.encrypt_with_ad(b"", plain))
+                except ConnectionClosedError:
+                    break
+            await ws.wait_closed()
+
+        async with _connection(endpoint) as (session, ws):
+            session._ws = ws
+            session._transport = await asyncio.wait_for(session._handshake(ws), 2)
+            with pytest.raises(ValueError, match="pending noise assemblies exceeded byte budget"):
+                await asyncio.wait_for(session._read_loop(), 2)
+            assert session._transport._decoder.pending_bytes == 0
+            assert session._transport._dead is True
 
     asyncio.run(scenario())

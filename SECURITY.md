@@ -77,7 +77,11 @@ all fragments: oversized messages close the connection with code 1009, even
 before the final fragment arrives. WebSocket compression is disabled, so
 compressed frames are rejected without inflation. A 4-frame receive-queue
 high-water mark applies backpressure. Larger application responses still use
-multiple bounded Noise chunks and remain subject to their downstream limits.
+multiple bounded Noise chunks and remain subject to their downstream limits:
+Noise frame reassembly caps each incoming assembly to 4 MiB plus 64 KiB of
+envelope headroom and caps all incomplete assemblies together to 8 MiB in
+aggregate (with monotonic-clock TTL eviction), rejecting and clearing pending
+buffers on overflow before protobuf decoding or downstream stream checks.
 
 VM lookup and token refresh HTTP bodies are limited to 1 MiB before JSON
 decoding. Reads use at most 64 KiB at a time and one extra byte to detect

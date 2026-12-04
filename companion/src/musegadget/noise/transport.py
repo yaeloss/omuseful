@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified by yaeloss for Omuseful: configurable Noise assembly budgets.
 
 from __future__ import annotations
 
@@ -35,7 +36,13 @@ from .envelope import (
     encode_service_request,
     encode_service_response,
 )
-from .framing import NoiseFrameDecoder, encode_noise_frames
+from .framing import (
+    MAX_ASSEMBLY_BYTES,
+    MAX_PENDING_ASSEMBLIES,
+    MAX_PENDING_BYTES,
+    NoiseFrameDecoder,
+    encode_noise_frames,
+)
 from .noise_xx import CipherState, NoiseProtocolError
 
 
@@ -84,10 +91,22 @@ def _coerce_service(service: Union[str, ServiceType]) -> ServiceType:
 
 
 class NoiseTransport:
-    def __init__(self, send: CipherState, recv: CipherState) -> None:
+    def __init__(
+        self,
+        send: CipherState,
+        recv: CipherState,
+        *,
+        max_assembly_bytes: int = MAX_ASSEMBLY_BYTES,
+        max_pending_bytes: int = MAX_PENDING_BYTES,
+        max_pending_assemblies: int = MAX_PENDING_ASSEMBLIES,
+    ) -> None:
         self._send = send
         self._recv = recv
-        self._decoder = NoiseFrameDecoder()
+        self._decoder = NoiseFrameDecoder(
+            max_assembly_bytes=max_assembly_bytes,
+            max_pending_bytes=max_pending_bytes,
+            max_pending_assemblies=max_pending_assemblies,
+        )
         self._next_stream_id = 1
         self._dead = False
 

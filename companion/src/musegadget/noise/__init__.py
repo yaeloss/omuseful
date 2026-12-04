@@ -35,6 +35,8 @@ from .envelope import (
 from .framing import (
     MAX_ASSEMBLY_BYTES,
     MAX_CHUNK_PAYLOAD,
+    MAX_PENDING_ASSEMBLIES,
+    MAX_PENDING_BYTES,
     MAX_TOTAL_CHUNKS,
     NoiseFrameDecoder,
     NoiseTransportFrame,
@@ -54,6 +56,8 @@ __all__ = [
     "Header",
     "MAX_ASSEMBLY_BYTES",
     "MAX_CHUNK_PAYLOAD",
+    "MAX_PENDING_ASSEMBLIES",
+    "MAX_PENDING_BYTES",
     "MAX_TOTAL_CHUNKS",
     "NoiseFrameDecoder",
     "NoiseProtocolError",

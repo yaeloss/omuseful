@@ -68,6 +68,12 @@ MAX_INBOUND_MESSAGE = 4 * 1024 * 1024
 # Bound assembly in the WebSocket parser, not after recv() has allocated it.
 MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024
 MAX_WEBSOCKET_QUEUE_FRAMES = 4
+# Bound Noise reassembly before protobuf decoding and downstream stream checks:
+# room for a max-size control message plus envelope headroom, with a tight
+# aggregate cap across all incomplete assemblies so they stay well within the
+# service memory budget.
+MAX_NOISE_ASSEMBLY_BYTES = MAX_INBOUND_MESSAGE + 64 * 1024
+MAX_NOISE_PENDING_BYTES = 8 * 1024 * 1024
 # Matches JavaScript's encodeURIComponent, as the firmware does.
 _URI_COMPONENT_SAFE = "-_.!~*'()"
 
@@ -241,7 +247,12 @@ class LinkSession:
         await ws.send(initiator.write_message3())
         send, recv = initiator.split()
         log.info("Noise session established")
-        return NoiseTransport(send, recv)
+        return NoiseTransport(
+            send,
+            recv,
+            max_assembly_bytes=MAX_NOISE_ASSEMBLY_BYTES,
+            max_pending_bytes=MAX_NOISE_PENDING_BYTES,
+        )
 
     async def _open_control_stream(self) -> None:
         encrypted = self._transport.start_stream_request("POST", CONTROL_PATH)
@@ -488,10 +499,12 @@ class _Request:
             data, ended = frame.value.body, frame.value.end_body
         else:
             data, ended = frame.value.data, frame.value.end_body
-        self.body += data
-        if len(self.body) > MAX_RESPONSE_BYTES:
+        if len(self.body) + len(data) > MAX_RESPONSE_BYTES:
+            self.body.clear()
             self.done.set_exception(ValueError("response too large"))
-        elif ended:
+            return
+        self.body += data
+        if ended:
             self.done.set_result((self.status, bytes(self.body)))
 
 
