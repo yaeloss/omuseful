@@ -1,12 +1,17 @@
 # Changelog
 
-## 0.1.4 (unreleased)
+## 0.1.6
 
 - Add an aggregate pending-byte cap to Noise frame reassembly (`8 MiB` across
   all incomplete assemblies, `4 MiB + 64 KiB` per assembly in the companion's
   link session, with monotonic TTL eviction and immediate buffer clearing on
   error), preventing incomplete Noise frames from exhausting the companion's
   memory budget before downstream response checks.
+- Re-run **Setup → Run setup** to update the installed companion with these
+  limits.
+
+## 0.1.5
+
 - Bound VM lookup and token refresh HTTP bodies to 1 MiB before JSON parsing,
   reject compressed responses, and close redirect/error bodies without draining
   them. Add a 256 MiB systemd service memory cap with swap disabled. Re-run
