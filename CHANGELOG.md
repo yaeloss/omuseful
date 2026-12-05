@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- Make BlueZ teardown during `--uninstall` rollback-safe: snapshot the active
+  drop-in and config before modifying them, roll back and reload/restart
+  `bluetooth.service` if restart fails, and delete `main.conf.pre-musegadget`
+  only after `bluetooth.service` restarts cleanly.
+
 ## 0.1.8
 
 - Write BlueZ configuration (`/etc/bluetooth/main.conf`) and its systemd

@@ -126,7 +126,8 @@ this hash. Symlinks in the checked source are refused, since a link target
 outside the installer's private build copy could be swapped after hashing.
 Changes to `/etc/bluetooth/main.conf` and its systemd override are staged and
 atomically replaced (with `fsync`), and rolled back automatically if
-`bluetooth.service` fails to reload or restart.
+`bluetooth.service` fails to reload or restart—both during setup and during
+uninstall (keeping `.pre-musegadget` until restart succeeds).
 
 ## Pairing
 

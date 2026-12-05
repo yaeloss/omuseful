@@ -31,7 +31,7 @@ MAX_JSON = 128 * 1024
 MAX_MESSAGE = 60 * 1024
 # Oldest companion this panel talks to. Bump together with the release
 # version; test_companion_contract.py keeps the stamps in agreement.
-MIN_COMPANION_VERSION = (0, 1, 8)
+MIN_COMPANION_VERSION = (0, 1, 9)
 STATUS = Path("/run/omuseful/status.json")
 SOCKET = Path("/run/musegadget/musegadget.sock")
 STATUS_FIELDS = ("paired", "connected", "pairing", "ble_name", "sdk_token_configured",

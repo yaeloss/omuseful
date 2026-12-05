@@ -282,6 +282,7 @@ def test_uninstall_restores_bluetooth_settings():
 def _bluez_harness(tmp_path):
     source = (Path(__file__).parents[1] / "install.sh").read_text()
     funcs = source[source.index("atomic_install_file() {"):source.index("\nsave_sdk_token()")]
+    uninstall_fn = source[source.index("uninstall() {"):source.index("\ncleanup_bluez_tmp()")]
     cleanup = source[source.index("cleanup_bluez_tmp() {"):source.index("\ncleanup_build()")]
     conf = tmp_path / "bluetooth" / "main.conf"
     conf.parent.mkdir(parents=True)
@@ -296,6 +297,11 @@ def _bluez_harness(tmp_path):
         'warn() { printf "%s\\n" "$*" >&2; }\n'
         'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
         'systemd_running() { return 0; }\n'
+        f'UNIT="{tmp_path}/musegadget.service"\n'
+        f'BIN_LINK="{tmp_path}/musegadget"\n'
+        f'PREFIX="{tmp_path}/prefix"\n'
+        f'STATE_DIR="{tmp_path}/state"\n'
+        'PURGE=0\n'
         f'BLUEZ_CONF="{conf}"\n'
         f'BLUEZ_DROPIN="{dropin}"\n'
         'BLUEZ_TMP=""\n'
@@ -313,11 +319,14 @@ def _bluez_harness(tmp_path):
         '}\n'
         + funcs
         + "\n"
+        + uninstall_fn
+        + "\n"
         + cleanup
         + '\ntrap cleanup_bluez_tmp EXIT\n'
         + 'case "$1" in\n'
         + '  conf) configure_bluez ;;\n'
         + '  dropin) disable_bluez_battery ;;\n'
+        + '  uninstall) uninstall ;;\n'
         + 'esac\n'
     )
     return script, conf, dropin, log_file, fail_flag
@@ -375,6 +384,47 @@ def test_disable_bluez_battery_rolls_back_new_and_existing_dropin_on_restart_fai
     assert failed2.returncode != 0
     assert dropin.read_text() == prior
     assert not list(dropin.parent.glob("*.tmp.*"))
+
+
+def test_uninstall_rolls_back_dropin_and_keeps_conf_backup_on_restart_failure(tmp_path):
+    script, conf, dropin, log_file, fail_flag = _bluez_harness(tmp_path)
+    backup = tmp_path / "bluetooth" / "main.conf.pre-musegadget"
+    active_conf = "[GATT]\nExchangeMTU = 256\n"
+    original_conf = "[GATT]\nExchangeMTU = 517\n"
+    active_dropin = "# musegadget\n[Service]\nExecStart=\nExecStart=/usr/lib/bluetooth/bluetoothd --noplugin=battery\n"
+
+    # 1) Failing restart after removing the drop-in restores the drop-in and leaves backup intact.
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text(active_dropin)
+    conf.write_text(active_conf)
+    backup.write_text(original_conf)
+    fail_flag.write_text("1")
+
+    res1 = subprocess.run(["bash", str(script), "uninstall"], capture_output=True, text=True, check=False, timeout=20)
+    assert res1.returncode != 0
+    assert "restored previous drop-in" in res1.stderr
+    assert dropin.read_text() == active_dropin
+    assert conf.read_text() == active_conf
+    assert backup.read_text() == original_conf
+
+    # 2) Failing restart after restoring main.conf rolls back main.conf AND preserves main.conf.pre-musegadget.
+    dropin.unlink()
+    log_file.unlink()
+    fail_flag.write_text("1")
+
+    res2 = subprocess.run(["bash", str(script), "uninstall"], capture_output=True, text=True, check=False, timeout=20)
+    assert res2.returncode != 0
+    assert "kept" in res2.stderr and "restored previous configuration" in res2.stderr
+    assert conf.read_text() == active_conf
+    assert backup.read_text() == original_conf
+
+    # 3) Once restart succeeds, original main.conf is restored and backup is removed only afterwards.
+    log_file.unlink()
+    res3 = subprocess.run(["bash", str(script), "uninstall"], capture_output=True, text=True, check=False, timeout=20)
+    assert res3.returncode == 0, res3.stderr
+    assert conf.read_text() == original_conf
+    assert not backup.exists()
+    assert not dropin.exists()
 
 
 # Set by the environment, bash, or /etc/os-release (sourced by install.sh).

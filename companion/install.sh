@@ -29,6 +29,7 @@ set -euo pipefail
 PREFIX="/opt/musegadget"
 VENV="$PREFIX/venv"
 UNIT="/etc/systemd/system/musegadget.service"
+BIN_LINK="/usr/local/bin/musegadget"
 STATE_DIR="/var/lib/musegadget"
 BLUEZ_CONF="/etc/bluetooth/main.conf"
 BLUEZ_DROPIN="/etc/systemd/system/bluetooth.service.d/zz-musegadget.conf"
@@ -211,7 +212,7 @@ install_musegadget() {
     data="$(as_root "$VENV/bin/python" -I -c 'import musegadget, os; print(os.path.join(os.path.dirname(musegadget.__file__), "data"))')"
     as_root "$uv" pip install --quiet --python "$VENV/bin/python" --require-hashes \
         -r "$data/requirements.lock"
-    as_root ln -sf "$VENV/bin/musegadget" /usr/local/bin/musegadget
+    as_root ln -sf "$VENV/bin/musegadget" "$BIN_LINK"
     record_source_hash "$SOURCE_HASH"
     DATA_DIR="$data"
 }
@@ -499,7 +500,7 @@ uninstall() {
     if systemd_running && [ -f "$UNIT" ]; then
         as_root systemctl disable --now musegadget.service >/dev/null 2>&1 || true
     fi
-    as_root rm -f "$UNIT" /usr/local/bin/musegadget
+    as_root rm -f "$UNIT" "$BIN_LINK"
     if systemd_running; then as_root systemctl daemon-reload; fi
     as_root rm -rf "$PREFIX"
     if [ "$PURGE" = 1 ]; then
@@ -508,21 +509,48 @@ uninstall() {
     else
         say "Kept the device identity and pairing in $STATE_DIR (use --purge to remove them)."
     fi
-    if [ -f "$BLUEZ_DROPIN" ]; then
+    local dropin_rollback="" conf_rollback=""
+    if as_root test -f "$BLUEZ_DROPIN" || as_root test -f "$BLUEZ_CONF.pre-musegadget"; then
+        BLUEZ_TMP="$(as_root mktemp -d /tmp/omuseful-bluez.XXXXXX)"
+    fi
+    if as_root test -f "$BLUEZ_DROPIN"; then
+        dropin_rollback="$BLUEZ_TMP/zz-musegadget.conf.rollback"
+        as_root cp -p "$BLUEZ_DROPIN" "$dropin_rollback"
         as_root rm -f "$BLUEZ_DROPIN"
         if systemd_running; then
-            as_root systemctl daemon-reload
-            as_root systemctl restart bluetooth
+            if ! (as_root systemctl daemon-reload && as_root systemctl restart bluetooth); then
+                warn "bluetooth.service failed to restart after removing $BLUEZ_DROPIN; rolling back."
+                atomic_install_file "$dropin_rollback" "$BLUEZ_DROPIN" 0644
+                as_root systemctl daemon-reload || true
+                as_root systemctl restart bluetooth || true
+                die "could not restart bluetooth after removing $BLUEZ_DROPIN; restored previous drop-in."
+            fi
         fi
+        as_root rmdir --ignore-fail-on-non-empty "$(dirname "$BLUEZ_DROPIN")" 2>/dev/null || true
         say "Turned BlueZ's battery plugin back on."
     fi
-    if [ -f "$BLUEZ_CONF.pre-musegadget" ]; then
+    if as_root test -f "$BLUEZ_CONF.pre-musegadget"; then
+        if as_root test -f "$BLUEZ_CONF"; then
+            conf_rollback="$BLUEZ_TMP/main.conf.rollback"
+            as_root cp -p "$BLUEZ_CONF" "$conf_rollback"
+        fi
         atomic_install_file "$BLUEZ_CONF.pre-musegadget" "$BLUEZ_CONF" 0644
+        if systemd_running; then
+            if ! as_root systemctl restart bluetooth; then
+                warn "bluetooth.service failed to restart after restoring $BLUEZ_CONF; rolling back."
+                if [ -n "$conf_rollback" ]; then
+                    atomic_install_file "$conf_rollback" "$BLUEZ_CONF" 0644
+                else
+                    as_root rm -f "$BLUEZ_CONF"
+                fi
+                as_root systemctl restart bluetooth || true
+                die "could not restart bluetooth after restoring $BLUEZ_CONF; kept $BLUEZ_CONF.pre-musegadget and restored previous configuration."
+            fi
+        fi
         as_root rm -f "$BLUEZ_CONF.pre-musegadget"
-        if systemd_running; then as_root systemctl restart bluetooth; fi
         say "Restored the original BlueZ settings ($BLUEZ_CONF)."
     fi
-    as_root rmdir --ignore-fail-on-non-empty "$(dirname "$BLUEZ_DROPIN")" 2>/dev/null || true
+    cleanup_bluez_tmp
 }
 
 cleanup_bluez_tmp() {
