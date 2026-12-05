@@ -225,13 +225,59 @@ configure_omuseful_access() {
         "$DATA_DIR/omuseful-hardening.conf" "$OMUSEFUL_DROPIN"
 }
 
+atomic_install_file() {
+    # Atomically replace $2 with contents of $1 (or stdin if $1 is "-"),
+    # fsyncing the temp file and parent directory before os.replace().
+    local src="$1" dst="$2" mode="${3:-0644}"
+    as_root python3 -I - "$src" "$dst" "$mode" <<'EOF'
+import os, stat, sys, tempfile
+
+src, dst, default_mode = sys.argv[1], sys.argv[2], int(sys.argv[3], 8)
+data = sys.stdin.buffer.read() if src == "-" else open(src, "rb").read()
+parent = os.path.dirname(dst) or "."
+os.makedirs(parent, exist_ok=True)
+existing = None
+try:
+    existing = os.stat(dst)
+except FileNotFoundError:
+    pass
+
+fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".tmp.", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if existing is not None:
+        os.chmod(tmp, stat.S_IMODE(existing.st_mode))
+        if os.geteuid() == 0:
+            os.chown(tmp, existing.st_uid, existing.st_gid)
+    else:
+        os.chmod(tmp, default_mode)
+    os.replace(tmp, dst)
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+EOF
+}
+
 configure_bluez() {
     # The Muse Android app writes (MTU - 3)-byte packets and fails above 512,
     # so keep the negotiated MTU at 256, as the ESP32 firmware does.
-    local result
-    result="$(as_root python3 -I - "$BLUEZ_CONF" <<'EOF'
-import re, shutil, sys
-path = sys.argv[1]
+    local result="" staged="" rollback="" created_backup=0
+    BLUEZ_TMP="$(as_root mktemp -d /tmp/omuseful-bluez.XXXXXX)"
+    staged="$BLUEZ_TMP/main.conf.new"
+    result="$(as_root python3 -I - "$BLUEZ_CONF" "$staged" <<'EOF'
+import re, sys
+path, staged = sys.argv[1], sys.argv[2]
 try:
     text = open(path).read()
 except FileNotFoundError:
@@ -248,19 +294,39 @@ elif re.search(r"^\[GATT\]\s*$", text, re.M):
     text = re.sub(r"^\[GATT\]\s*$", "[GATT]\n" + line, text, count=1, flags=re.M)
 else:
     text = text.rstrip("\n") + ("\n\n" if text else "") + "[GATT]\n" + line + "\n"
-if text != "":
-    try:
-        shutil.copy2(path, path + ".pre-musegadget")
-    except FileNotFoundError:
-        pass
-open(path, "w").write(text)
+with open(staged, "w") as f:
+    f.write(text)
 print("changed")
 EOF
 )"
     if [ "$result" = changed ]; then
+        if as_root test -f "$BLUEZ_CONF"; then
+            rollback="$BLUEZ_TMP/main.conf.rollback"
+            as_root cp -p "$BLUEZ_CONF" "$rollback"
+            if ! as_root test -f "$BLUEZ_CONF.pre-musegadget"; then
+                atomic_install_file "$BLUEZ_CONF" "$BLUEZ_CONF.pre-musegadget" 0644
+                created_backup=1
+            fi
+        fi
+        atomic_install_file "$staged" "$BLUEZ_CONF" 0644
         say "Set BlueZ ExchangeMTU = 256 (backup: $BLUEZ_CONF.pre-musegadget)"
-        if systemd_running; then as_root systemctl restart bluetooth; fi
+        if systemd_running; then
+            if ! as_root systemctl restart bluetooth; then
+                warn "bluetooth.service failed to restart after updating $BLUEZ_CONF; rolling back."
+                if [ -n "$rollback" ]; then
+                    atomic_install_file "$rollback" "$BLUEZ_CONF" 0644
+                else
+                    as_root rm -f "$BLUEZ_CONF"
+                fi
+                if [ "$created_backup" = 1 ]; then
+                    as_root rm -f "$BLUEZ_CONF.pre-musegadget"
+                fi
+                as_root systemctl restart bluetooth || true
+                die "could not restart bluetooth after updating $BLUEZ_CONF; restored previous configuration."
+            fi
+        fi
     fi
+    cleanup_bluez_tmp
     disable_bluez_battery
 }
 
@@ -269,11 +335,13 @@ EOF
 # which this device refuses, and iOS pairing can drop. Gadgets never bond.
 disable_bluez_battery() {
     systemd_running || return 0
-    local unit_text result
+    local unit_text="" result="" staged="" rollback="" dropin_dir=""
     unit_text="$(systemctl cat bluetooth.service 2>/dev/null || true)"
-    result="$(as_root python3 -I - "$BLUEZ_DROPIN" "$unit_text" <<'EOF'
-import os, re, sys
-path, unit_text = sys.argv[1], sys.argv[2]
+    BLUEZ_TMP="$(as_root mktemp -d /tmp/omuseful-bluez.XXXXXX)"
+    staged="$BLUEZ_TMP/zz-musegadget.conf.new"
+    result="$(as_root python3 -I - "$staged" "$unit_text" <<'EOF'
+import re, sys
+staged, unit_text = sys.argv[1], sys.argv[2]
 # The last non-empty ExecStart= across the unit and its drop-ins is the one
 # systemd runs. Leave anything quoted alone rather than risk rewriting it.
 lines = re.findall(r"^ExecStart=(.*)$", unit_text, re.M)
@@ -295,8 +363,7 @@ for i, arg in enumerate(args):
         break
 else:
     args.append("--noplugin=battery")
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w") as f:
+with open(staged, "w") as f:
     f.write("# Written by the musegadget installer: never ask phones to bond.\n"
             "[Service]\nExecStart=\nExecStart=" + " ".join(args) + "\n")
 print("changed")
@@ -304,12 +371,29 @@ EOF
 )"
     case "$result" in
         changed)
+            if as_root test -f "$BLUEZ_DROPIN"; then
+                rollback="$BLUEZ_TMP/zz-musegadget.conf.rollback"
+                as_root cp -p "$BLUEZ_DROPIN" "$rollback"
+            fi
+            atomic_install_file "$staged" "$BLUEZ_DROPIN" 0644
             say "Turned off BlueZ's battery plugin so phones are never asked to bond ($BLUEZ_DROPIN)"
-            as_root systemctl daemon-reload
-            as_root systemctl restart bluetooth
+            if ! (as_root systemctl daemon-reload && as_root systemctl restart bluetooth); then
+                warn "bluetooth.service failed to restart after updating $BLUEZ_DROPIN; rolling back."
+                if [ -n "$rollback" ]; then
+                    atomic_install_file "$rollback" "$BLUEZ_DROPIN" 0644
+                else
+                    as_root rm -f "$BLUEZ_DROPIN"
+                    dropin_dir="$(dirname "$BLUEZ_DROPIN")"
+                    as_root rmdir --ignore-fail-on-non-empty "$dropin_dir" 2>/dev/null || true
+                fi
+                as_root systemctl daemon-reload || true
+                as_root systemctl restart bluetooth || true
+                die "could not restart bluetooth after updating $BLUEZ_DROPIN; restored previous configuration."
+            fi
             ;;
         skipped) say "Left BlueZ plugins as they are: could not read bluetooth.service's command line." ;;
     esac
+    cleanup_bluez_tmp
 }
 
 save_sdk_token() {
@@ -433,7 +517,7 @@ uninstall() {
         say "Turned BlueZ's battery plugin back on."
     fi
     if [ -f "$BLUEZ_CONF.pre-musegadget" ]; then
-        as_root cp -p "$BLUEZ_CONF.pre-musegadget" "$BLUEZ_CONF"
+        atomic_install_file "$BLUEZ_CONF.pre-musegadget" "$BLUEZ_CONF" 0644
         as_root rm -f "$BLUEZ_CONF.pre-musegadget"
         if systemd_running; then as_root systemctl restart bluetooth; fi
         say "Restored the original BlueZ settings ($BLUEZ_CONF)."
@@ -441,15 +525,23 @@ uninstall() {
     as_root rmdir --ignore-fail-on-non-empty "$(dirname "$BLUEZ_DROPIN")" 2>/dev/null || true
 }
 
+cleanup_bluez_tmp() {
+    if [ -n "${BLUEZ_TMP:-}" ]; then
+        as_root rm -rf "$BLUEZ_TMP"
+        BLUEZ_TMP=""
+    fi
+}
+
 cleanup_build() {
     if [ -n "${BUILD_TMP:-}" ]; then
         as_root rm -rf "$BUILD_TMP"
         BUILD_TMP=""
     fi
+    cleanup_bluez_tmp
 }
 
 main() {
-    SOURCE="$DEFAULT_SOURCE" SDK_TOKEN="" ASSUME_YES=0 NO_PAIR=0 UNINSTALL=0 PURGE=0 BUILD_TMP="" SETUP_USER=""
+    SOURCE="$DEFAULT_SOURCE" SDK_TOKEN="" ASSUME_YES=0 NO_PAIR=0 UNINSTALL=0 PURGE=0 BUILD_TMP="" BLUEZ_TMP="" SETUP_USER=""
     trap cleanup_build EXIT
     while [ $# -gt 0 ]; do
         case "$1" in

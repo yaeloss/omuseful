@@ -120,12 +120,13 @@ records a hash of the installed source and asks for explicit confirmation
 before installing a changed tree; only confirm when you expected an update.
 The first install (or the first after `--purge`) has no recorded hash to
 compare against, so it is trusted as-is: install only a checkout you
-obtained and inspected yourself. `--yes` waives the changed-tree
-confirmation (with a warning) for unattended installs, so don't use it for
-interactive setup. Generated caches do not affect this hash. Symlinks in
-the checked source are refused, since a link
-target outside the installer's private build copy could be swapped after
-hashing.
+obtained and inspected yourself. `--yes` waives the changed-tree confirmation (with a warning) for unattended
+installs, so don't use it for interactive setup. Generated caches do not affect
+this hash. Symlinks in the checked source are refused, since a link target
+outside the installer's private build copy could be swapped after hashing.
+Changes to `/etc/bluetooth/main.conf` and its systemd override are staged and
+atomically replaced (with `fsync`), and rolled back automatically if
+`bluetooth.service` fails to reload or restart.
 
 ## Pairing
 

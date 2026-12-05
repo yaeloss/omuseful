@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8
+
+- Write BlueZ configuration (`/etc/bluetooth/main.conf`) and its systemd
+  drop-in (`zz-musegadget.conf`) atomically via temp file + `fsync` +
+  `os.replace()`, and automatically roll back and restart `bluetooth.service`
+  if `daemon-reload` or restart fails. Also restore the BlueZ backup atomically
+  on uninstall.
+
 ## 0.1.7
 
 - Enforce `MIN_COMPANION_VERSION` (`0.1.7`) in the local bridge's status,

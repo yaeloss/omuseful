@@ -274,8 +274,107 @@ def test_installer_refuses_a_token_argument():
 
 def test_uninstall_restores_bluetooth_settings():
     source = (Path(__file__).parents[1] / "install.sh").read_text()
-    assert 'as_root cp -p "$BLUEZ_CONF.pre-musegadget" "$BLUEZ_CONF"' in source
+    assert 'atomic_install_file "$BLUEZ_CONF.pre-musegadget" "$BLUEZ_CONF"' in source
+    assert 'as_root rm -f "$BLUEZ_CONF.pre-musegadget"' in source
     assert 'as_root rm -f "$BLUEZ_DROPIN"' in source
+
+
+def _bluez_harness(tmp_path):
+    source = (Path(__file__).parents[1] / "install.sh").read_text()
+    funcs = source[source.index("atomic_install_file() {"):source.index("\nsave_sdk_token()")]
+    cleanup = source[source.index("cleanup_bluez_tmp() {"):source.index("\ncleanup_build()")]
+    conf = tmp_path / "bluetooth" / "main.conf"
+    conf.parent.mkdir(parents=True)
+    dropin = tmp_path / "systemd" / "bluetooth.service.d" / "zz-musegadget.conf"
+    log_file = tmp_path / "systemctl.log"
+    fail_flag = tmp_path / "fail_restart"
+    script = tmp_path / "bluez_harness.sh"
+    script.write_text(
+        'set -euo pipefail\n'
+        'as_root() { "$@"; }\n'
+        'say() { :; }\n'
+        'warn() { printf "%s\\n" "$*" >&2; }\n'
+        'die() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+        'systemd_running() { return 0; }\n'
+        f'BLUEZ_CONF="{conf}"\n'
+        f'BLUEZ_DROPIN="{dropin}"\n'
+        'BLUEZ_TMP=""\n'
+        'systemctl() {\n'
+        f'  printf "%s\\n" "$*" >> "{log_file}"\n'
+        '  if [ "$1" = cat ]; then\n'
+        '    printf "[Service]\\nExecStart=/usr/lib/bluetooth/bluetoothd\\n"\n'
+        '    return 0\n'
+        '  fi\n'
+        f'  if [ "$1" = restart ] && [ -f "{fail_flag}" ]; then\n'
+        f'    rm -f "{fail_flag}"\n'
+        '    return 1\n'
+        '  fi\n'
+        '  return 0\n'
+        '}\n'
+        + funcs
+        + "\n"
+        + cleanup
+        + '\ntrap cleanup_bluez_tmp EXIT\n'
+        + 'case "$1" in\n'
+        + '  conf) configure_bluez ;;\n'
+        + '  dropin) disable_bluez_battery ;;\n'
+        + 'esac\n'
+    )
+    return script, conf, dropin, log_file, fail_flag
+
+
+def test_configure_bluez_writes_atomically_and_rolls_back_on_restart_failure(tmp_path):
+    script, conf, dropin, log_file, fail_flag = _bluez_harness(tmp_path)
+    original = "[GATT]\nExchangeMTU = 517\n"
+    conf.write_text(original)
+    fail_flag.write_text("1")
+
+    failed = subprocess.run(["bash", str(script), "conf"], capture_output=True, text=True, check=False, timeout=20)
+    assert failed.returncode != 0
+    assert "restored previous configuration" in failed.stderr
+    assert conf.read_text() == original
+    assert not (tmp_path / "bluetooth" / "main.conf.pre-musegadget").exists()
+    assert not list(conf.parent.glob("*.tmp.*"))
+    assert log_file.read_text().splitlines() == ["restart bluetooth", "restart bluetooth"]
+
+    # Happy path writes atomically, creates backup, and configures drop-in.
+    log_file.unlink()
+    ok = subprocess.run(["bash", str(script), "conf"], capture_output=True, text=True, check=False, timeout=20)
+    assert ok.returncode == 0, ok.stderr
+    assert "ExchangeMTU = 256" in conf.read_text()
+    assert (tmp_path / "bluetooth" / "main.conf.pre-musegadget").read_text() == original
+    assert "--noplugin=battery" in dropin.read_text()
+    assert not list(conf.parent.glob("*.tmp.*"))
+    assert not list(dropin.parent.glob("*.tmp.*"))
+
+
+def test_disable_bluez_battery_rolls_back_new_and_existing_dropin_on_restart_failure(tmp_path):
+    script, _conf, dropin, log_file, fail_flag = _bluez_harness(tmp_path)
+
+    # New drop-in: failed restart removes the newly created drop-in and reloads.
+    fail_flag.write_text("1")
+    failed = subprocess.run(["bash", str(script), "dropin"], capture_output=True, text=True, check=False, timeout=20)
+    assert failed.returncode != 0
+    assert not dropin.exists()
+    assert not dropin.parent.exists()
+    assert log_file.read_text().splitlines() == [
+        "cat bluetooth.service",
+        "daemon-reload",
+        "restart bluetooth",
+        "daemon-reload",
+        "restart bluetooth",
+    ]
+
+    # Existing drop-in: failed restart restores the exact prior contents.
+    log_file.unlink()
+    dropin.parent.mkdir(parents=True)
+    prior = "# prior override\n[Service]\nExecStart=\nExecStart=/usr/lib/bluetooth/bluetoothd\n"
+    dropin.write_text(prior)
+    fail_flag.write_text("1")
+    failed2 = subprocess.run(["bash", str(script), "dropin"], capture_output=True, text=True, check=False, timeout=20)
+    assert failed2.returncode != 0
+    assert dropin.read_text() == prior
+    assert not list(dropin.parent.glob("*.tmp.*"))
 
 
 # Set by the environment, bash, or /etc/os-release (sourced by install.sh).
