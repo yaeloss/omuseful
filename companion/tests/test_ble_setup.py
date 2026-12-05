@@ -385,3 +385,37 @@ def test_provision_refusal_without_session_keys_does_not_deadlock():
     worker.join(2.0)
     assert not worker.is_alive(), "provision refusal deadlocked on the state lock"
     assert h.pairing.encrypt_status("probe") is None
+
+
+def test_inbox_overflow_bounds_queued_messages_and_disconnects_peer():
+    from musegadget.ble_setup import MAX_PENDING_MESSAGES
+
+    h = Harness()
+    payload = b'{"action":"get_device_info"}'
+    # Worker is not started, so completed messages accumulate in the inbox.
+    for _ in range(MAX_PENDING_MESSAGES + 5):
+        h.controller.on_write(payload, peer="peer-a")
+
+    assert len(h.controller._inbox) == MAX_PENDING_MESSAGES
+    assert h.controller._inbox_bytes == MAX_PENDING_MESSAGES * len(payload)
+    assert h.transport.disconnects == [0] * 5
+
+    # Disconnect clears any queued messages from that peer, and stop never blocks.
+    h.controller.on_disconnect("peer-a")
+    assert len(h.controller._inbox) == 0
+    assert h.controller._inbox_bytes == 0
+    h.controller.stop()
+
+
+def test_stop_does_not_block_when_inbox_is_full():
+    from musegadget.ble_setup import MAX_PENDING_MESSAGES
+
+    h = Harness()
+    payload = b'{"action":"get_device_info"}'
+    for _ in range(MAX_PENDING_MESSAGES):
+        h.controller.on_write(payload, peer="peer-a")
+    assert len(h.controller._inbox) == MAX_PENDING_MESSAGES
+
+    h.controller.stop()
+    assert len(h.controller._inbox) == 0
+    assert h.controller._inbox_bytes == 0

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.7
+
+- Enforce `MIN_COMPANION_VERSION` (`0.1.7`) in the local bridge's status,
+  setup guide, and chat send paths so an outdated or unversioned companion is
+  blocked from chat and immediately offered **Run setup** to upgrade, even when
+  already paired.
+- Cap in-flight `link.invoke` tasks at `MAX_CONCURRENT_INVOKES` (4) instead of
+  queueing excess requests, add outbound frame send timeouts, and bound the
+  elevated BLE pairing controller's inbox queue to 8 messages / 64 KiB (with
+  disconnect on overflow, queue cleanup on disconnect, and oversized unchunked
+  write rejection).
+- Refuse all HTTP 3xx redirects on the Noise WebSocket and verify the connected
+  destination matches the pinned `wss://*.metaaivm.com:443` endpoint before
+  running the Noise XX handshake, registration, or chat.
+- Re-run **Setup → Run setup** to update the installed companion.
+
 ## 0.1.6
 
 - Add an aggregate pending-byte cap to Noise frame reassembly (`8 MiB` across

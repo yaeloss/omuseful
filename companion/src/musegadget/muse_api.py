@@ -91,10 +91,16 @@ def api_root(api_url_v2: str = "") -> str:
     return API_BASE
 
 
+def is_trusted_noise_host(value: object) -> bool:
+    """True for Meta's Noise gateway host or a subdomain under it."""
+    host = value.strip().lower() if isinstance(value, str) else ""
+    return _trusted_host(host, NOISE_HOST, NOISE_HOST_SUFFIX)
+
+
 def trusted_noise_host(value: object) -> str:
     """The Noise host from the pairing, or Meta's default when untrusted."""
     host = value.strip().lower() if isinstance(value, str) else ""
-    if _trusted_host(host, NOISE_HOST, NOISE_HOST_SUFFIX):
+    if is_trusted_noise_host(host):
         return host
     if host:
         log.warning("ignoring untrusted Noise host from the pairing")

@@ -85,3 +85,9 @@ def test_oversize_message_is_discarded():
     assembler = ChunkAssembler(max_bytes=20)
     chunks = encode_chunks(b"z" * 30, 23)
     assert [assembler.feed(c) for c in chunks] == [None, None]
+
+
+def test_oversize_plain_write_is_discarded():
+    assembler = ChunkAssembler(max_bytes=20)
+    assert assembler.feed(b"a" * 21) is None
+    assert assembler.feed(b"a" * 20) == b"a" * 20

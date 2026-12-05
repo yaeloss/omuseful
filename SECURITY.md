@@ -82,6 +82,18 @@ Noise frame reassembly caps each incoming assembly to 4 MiB plus 64 KiB of
 envelope headroom and caps all incomplete assemblies together to 8 MiB in
 aggregate (with monotonic-clock TTL eviction), rejecting and clearing pending
 buffers on overflow before protobuf decoding or downstream stream checks.
+Inbound `link.invoke` handling is strictly capped at 4 in-flight tasks (excess
+invokes are dropped rather than queued), and the Noise WebSocket refuses all
+HTTP 3xx redirects and verifies the destination stays on the pinned
+`wss://*.metaaivm.com:443` host before running the Noise XX handshake.
+
+The local helper enforces a minimum companion version (`MIN_COMPANION_VERSION`)
+in status checks, the setup guide, and chat sends: an older or unversioned
+companion is marked incompatible, blocked from sending chat, and offered **Run
+setup** to upgrade even when already paired. During BLE pairing (`sudo
+musegadget pair`), the elevated setup controller caps its completed-command
+inbox to 8 messages (64 KiB total), rejects oversized unchunked writes, clears
+queued commands on disconnect, and disconnects peers that overflow the queue.
 
 VM lookup and token refresh HTTP bodies are limited to 1 MiB before JSON
 decoding. Reads use at most 64 KiB at a time and one extra byte to detect

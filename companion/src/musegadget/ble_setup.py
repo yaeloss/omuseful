@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified by yaeloss for Omuseful: bounded BLE setup inbox queue.
 
 """BLE setup commands: the protocol logic behind the GATT characteristics.
 
@@ -22,14 +23,14 @@ counters reach the phone in order.
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
-import queue
 import threading
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
-from musegadget.ble_framing import ChunkAssembler, encode_chunks
+from musegadget.ble_framing import MAX_MESSAGE_BYTES, ChunkAssembler, encode_chunks
 from musegadget.identity import Identity
 from musegadget.pairing import (
     BUTTON_CONFIRM_TIMEOUT_S,
@@ -50,6 +51,10 @@ PLAINTEXT_STATUSES = frozenset({
     "error_pairing_decrypt",
 })
 DISCONNECT_AFTER_ERROR_S = 0.3
+# Cap completed BLE setup commands waiting on the worker thread so a peer
+# cannot exhaust memory in the elevated pairing process.
+MAX_PENDING_MESSAGES = 8
+MAX_PENDING_BYTES = MAX_PENDING_MESSAGES * MAX_MESSAGE_BYTES
 
 
 class Transport(Protocol):
@@ -127,7 +132,10 @@ class SetupController:
         self._confirm_timeout_s = confirm_timeout_s
         self._assemblers: dict[str, ChunkAssembler] = {}
         self._peer = ""
-        self._inbox: queue.Queue[tuple[str, bytes] | None] = queue.Queue()
+        self._inbox: collections.deque[tuple[str, bytes]] = collections.deque()
+        self._inbox_bytes = 0
+        self._inbox_cond = threading.Condition()
+        self._stopped = False
         self._tx_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._plaintext_blocked = False
@@ -147,7 +155,23 @@ class SetupController:
             assembler = self._assemblers.setdefault(peer, ChunkAssembler())
             message = assembler.feed(packet)
         if message is not None:
-            self._inbox.put((peer, message))
+            if not self._enqueue(peer, message):
+                log.warning("BLE setup inbox full for %s; disconnecting peer", peer)
+                self._transport.disconnect(0, peer)
+
+    def _enqueue(self, peer: str, message: bytes) -> bool:
+        with self._inbox_cond:
+            if self._stopped:
+                return True
+            if (
+                len(self._inbox) >= MAX_PENDING_MESSAGES
+                or self._inbox_bytes + len(message) > MAX_PENDING_BYTES
+            ):
+                return False
+            self._inbox.append((peer, message))
+            self._inbox_bytes += len(message)
+            self._inbox_cond.notify()
+            return True
 
     def on_disconnect(self, peer: str = "") -> None:
         with self._state_lock:
@@ -156,6 +180,11 @@ class SetupController:
             if ours:
                 self._peer = ""
                 self._plaintext_blocked = False
+        with self._inbox_cond:
+            if self._inbox:
+                kept = collections.deque(item for item in self._inbox if item[0] != peer)
+                self._inbox = kept
+                self._inbox_bytes = sum(len(msg) for _, msg in kept)
         if not ours:
             return
         log.info("BLE client disconnected; clearing pairing session")
@@ -181,7 +210,11 @@ class SetupController:
 
     def stop(self) -> None:
         self._end_confirmation()
-        self._inbox.put(None)
+        with self._inbox_cond:
+            self._stopped = True
+            self._inbox.clear()
+            self._inbox_bytes = 0
+            self._inbox_cond.notify_all()
 
     # -- Local confirmation -------------------------------------------------------
 
@@ -235,8 +268,14 @@ class SetupController:
             self._transport.disconnect(DISCONNECT_AFTER_ERROR_S, peer)
 
     def _run(self) -> None:
-        while (item := self._inbox.get()) is not None:
-            peer, message = item
+        while True:
+            with self._inbox_cond:
+                while not self._inbox and not self._stopped:
+                    self._inbox_cond.wait()
+                if self._stopped:
+                    return
+                peer, message = self._inbox.popleft()
+                self._inbox_bytes -= len(message)
             try:
                 self.handle_message(message, peer=peer)
             except Exception:
@@ -247,6 +286,10 @@ class SetupController:
     def handle_message(self, raw: bytes, decrypted: bool = False, peer: str = "") -> None:
         if not decrypted and not self._bind(peer):
             log.warning("ignoring command from second BLE device %s during pairing", peer)
+            return
+        if len(raw) > MAX_MESSAGE_BYTES:
+            log.warning("oversized command (%d bytes)", len(raw))
+            self.send_status("error_invalid_command")
             return
         try:
             command = json.loads(raw.decode("utf-8"))

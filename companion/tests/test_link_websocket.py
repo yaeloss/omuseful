@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosedError
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.extensions.permessage_deflate import PerMessageDeflate
 from websockets.frames import CloseCode, Frame, Opcode
+from websockets.http11 import Response
 
 from musegadget.link_client import (
     MAX_INBOUND_MESSAGE,
@@ -57,6 +59,7 @@ async def _connection(handler):
         session = _session()
         port = server.sockets[0].getsockname()[1]
         session._url = f"ws://127.0.0.1:{port}/v1/noise?vm_id=test-vm"
+        session._validate_destination = lambda uri: None
         ws = await session._open()
         try:
             yield session, ws
@@ -248,3 +251,61 @@ def test_incomplete_noise_assemblies_are_capped_in_aggregate_over_websocket(monk
             assert session._transport._dead is True
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 307, 308])
+def test_websocket_redirects_are_refused_without_connecting_to_target(status_code):
+    target_hits = []
+
+    async def scenario():
+        async def target_handler(ws):
+            target_hits.append(ws.request.path)
+            await ws.wait_closed()
+
+        async with serve(target_handler, "127.0.0.1", 0, close_timeout=1) as target_server:
+            target_port = target_server.sockets[0].getsockname()[1]
+            target_url = f"ws://127.0.0.1:{target_port}/v1/noise?vm_id=hijacked"
+
+            async def redirect_request(conn, req):
+                return Response(
+                    status_code,
+                    "Redirect",
+                    Headers([("Location", target_url)]),
+                )
+
+            async def unused_handler(ws):
+                await ws.wait_closed()
+
+            async with serve(
+                unused_handler, "127.0.0.1", 0, process_request=redirect_request, close_timeout=1,
+            ) as origin_server:
+                origin_port = origin_server.sockets[0].getsockname()[1]
+                session = _session()
+                session._url = f"ws://127.0.0.1:{origin_port}/v1/noise?vm_id=test-vm"
+                session._validate_destination = lambda uri: None
+                with pytest.raises(InvalidStatus) as exc_info:
+                    await asyncio.wait_for(session._open(), 2)
+                assert exc_info.value.response.status_code == status_code
+
+    asyncio.run(scenario())
+    assert target_hits == []
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "wss://evil.example/v1/noise?vm_id=test-vm",
+        "wss://hatch.metaaivm.com:8443/v1/noise?vm_id=test-vm",
+        "wss://user:pass@hatch.metaaivm.com/v1/noise?vm_id=test-vm",
+        "ws://hatch.metaaivm.com/v1/noise?vm_id=test-vm",
+        "ws://127.0.0.1:8080/v1/noise?vm_id=test-vm",
+    ],
+)
+def test_untrusted_noise_websocket_urls_are_rejected_before_connecting(bad_url, monkeypatch):
+    connect = AsyncMock(side_effect=AssertionError("should not connect to untrusted URL"))
+    monkeypatch.setattr("websockets.asyncio.client.connect", connect)
+    session = _session()
+    session._url = bad_url
+    with pytest.raises(ConnectionError):
+        asyncio.run(session._open())
+    connect.assert_not_called()

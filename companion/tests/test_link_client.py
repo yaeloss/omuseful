@@ -847,3 +847,46 @@ def test_image_entries_are_not_links():
         {"url": "https://ctl.example/\x01x"},
     ]})
     assert links == [{"url": "https://ok.example/page", "title": "Page"}]
+
+
+def test_invoke_tasks_are_capped_at_concurrency_limit():
+    from musegadget.link_client import MAX_CONCURRENT_INVOKES
+
+    async def scenario():
+        import threading
+
+        gate = threading.Event()
+        calls = []
+
+        def slow_command(command, params, timeout_ms):
+            calls.append(command)
+            gate.wait(2.0)
+            return {"ok": False, "error": "refused"}
+
+        session, vm = make_session(slow_command, [])
+        stop = asyncio.Event()
+        task = asyncio.ensure_future(session.run(stop))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        await vm.next_message()  # link.register
+
+        # Flood far more invokes than MAX_CONCURRENT_INVOKES while workers are busy.
+        for index in range(MAX_CONCURRENT_INVOKES + 20):
+            await vm.send_message({
+                "method": "link.invoke",
+                "id": f"inv-{index}",
+                "command": "system.run",
+                "params": {"blob": "x" * 1024},
+            })
+        # Let the read loop process all queued control messages.
+        await asyncio.sleep(0.1)
+        assert len(session._tasks) <= MAX_CONCURRENT_INVOKES
+
+        gate.set()
+        results = [await asyncio.wait_for(vm.next_message(), 2) for _ in range(MAX_CONCURRENT_INVOKES)]
+        assert len(results) == MAX_CONCURRENT_INVOKES
+        assert len(calls) == MAX_CONCURRENT_INVOKES
+        stop.set()
+        assert await asyncio.wait_for(task, 2) is Outcome.STOPPED
+
+    asyncio.run(scenario())

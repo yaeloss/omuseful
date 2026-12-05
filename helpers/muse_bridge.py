@@ -31,7 +31,7 @@ MAX_JSON = 128 * 1024
 MAX_MESSAGE = 60 * 1024
 # Oldest companion this panel talks to. Bump together with the release
 # version; test_companion_contract.py keeps the stamps in agreement.
-MIN_COMPANION_VERSION = (0, 1, 4)
+MIN_COMPANION_VERSION = (0, 1, 7)
 STATUS = Path("/run/omuseful/status.json")
 SOCKET = Path("/run/musegadget/musegadget.sock")
 STATUS_FIELDS = ("paired", "connected", "pairing", "ble_name", "sdk_token_configured",
@@ -314,6 +314,13 @@ def link_cards(raw, text: str = "") -> list[dict]:
     return cards
 
 
+def _parse_version(value) -> tuple[int, int, int] | None:
+    if not isinstance(value, str) or len(value) > 32:
+        return None
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", value)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
 def backend_status(path: Path = STATUS) -> dict:
     try:
         raw = read_object(path)
@@ -329,11 +336,16 @@ def backend_status(path: Path = STATUS) -> dict:
     stamp = raw.get("updated_at")
     if type(stamp) not in (int, float) or not -2 <= time.time() - stamp <= 4:
         return {"available": False, "state": "offline", "label": "Companion offline"}
+    version = _parse_version(raw.get("version"))
+    if version is None or version < MIN_COMPANION_VERSION:
+        result = {"available": False, "state": "incompatible",
+                  "label": "Companion update required"}
+        if version is not None:
+            result["version"] = raw["version"]
+        return result
     status = {key: raw[key] for key in STATUS_FIELDS if key in raw}
     for flag in ("paired", "connected", "pairing", "sdk_token_configured", "sdk_token_needs_pairing"):
         status[flag] = raw.get(flag) is True
-    if not (isinstance(status.get("version"), str) and len(status["version"]) <= 32):
-        status.pop("version", None)
     status["ble_name"] = visible_text(status.get("ble_name", ""))[:64]
     status["available"] = True
     if status["pairing"]:
@@ -391,9 +403,10 @@ def setup_guide(status: dict, access: bool) -> dict:
     token, then pair with the Muse app. Each step can open Omarchy's floating
     terminal with a fixed command ("run"), or copy it ("command").
     """
-    version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", status.get("version", ""))
-    if version and tuple(map(int, version.groups())) < MIN_COMPANION_VERSION:
-        status = {"available": False, "state": "incompatible"}
+    if status.get("available") is True:
+        version = _parse_version(status.get("version"))
+        if version is None or version < MIN_COMPANION_VERSION:
+            status = {"available": False, "state": "incompatible"}
     if status.get("available") is not True:
         state = status.get("state")
         body = ("1. Get your SDK token from Muse.\n"
@@ -475,7 +488,10 @@ def delivery_error(delivery: str) -> dict:
 def send(message, on_event, status_path: Path = STATUS, socket_path: Path = SOCKET) -> dict:
     if not isinstance(message, str) or not message.strip():
         raise ValueError("message is empty")
-    if not backend_status(status_path).get("connected"):
+    status = backend_status(status_path)
+    if status.get("state") == "incompatible":
+        raise ValueError("Companion update required. Run setup again.")
+    if not status.get("connected"):
         raise ValueError("Muse is not connected")
     body = json.dumps({"message": message, "stream": True}).encode() + b"\n"
     if len(body) > MAX_MESSAGE:

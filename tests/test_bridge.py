@@ -18,10 +18,14 @@ spec.loader.exec_module(bridge)
 
 
 
+CURRENT_VERSION = ".".join(map(str, bridge.MIN_COMPANION_VERSION))
+
+
 def write_status(path: Path, **fields) -> Path:
     data = {"schema_version": 1, "backend": "omuseful", "chat_only": True,
             "paired": True, "connected": True, "updated_at": time.time(),
-            "ble_name": "MuseGadgetABCDEF", "sdk_token_configured": True}
+            "ble_name": "MuseGadgetABCDEF", "sdk_token_configured": True,
+            "version": CURRENT_VERSION}
     data.update(fields)
     path.write_text(json.dumps(data))
     return path
@@ -137,10 +141,10 @@ def test_setup_command_does_everything_and_says_chat_only():
 
 
 @pytest.mark.parametrize("status,current,token_done,pair_done,complete", [
-    ({"available": True}, 0, False, False, False),
-    ({"available": True, "sdk_token_configured": True}, 1, True, False, False),
-    ({"available": True, "sdk_token_configured": True, "paired": True}, 1, True, True, False),
-    ({"available": True, "sdk_token_configured": True, "paired": True, "connected": True}, 1, True, True, True),
+    ({"available": True, "version": CURRENT_VERSION}, 0, False, False, False),
+    ({"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True}, 1, True, False, False),
+    ({"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True, "paired": True}, 1, True, True, False),
+    ({"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True, "paired": True, "connected": True}, 1, True, True, True),
 ])
 def test_installed_flow_is_token_then_pair(status, current, token_done, pair_done, complete):
     guide = bridge.setup_guide(status, True)
@@ -151,23 +155,23 @@ def test_installed_flow_is_token_then_pair(status, current, token_done, pair_don
 
 
 @pytest.mark.parametrize("status", [
-    {"available": True},
-    {"available": True, "sdk_token_configured": True, "pairing": True},
-    {"available": True, "sdk_token_configured": True, "paired": True},
+    {"available": True, "version": CURRENT_VERSION},
+    {"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True, "pairing": True},
+    {"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True, "paired": True},
 ])
 def test_pair_command_is_only_offered_when_ready(status):
     assert bridge.setup_guide(status, True)["steps"][1]["command_enabled"] is False
 
 
 def test_guide_links_and_commands_are_fixed():
-    token, pair = bridge.setup_guide({"available": True}, True)["steps"]
+    token, pair = bridge.setup_guide({"available": True, "version": CURRENT_VERSION}, True)["steps"]
     assert token["url"] == "https://gadgets.muse.ai/settings/sdk-tokens"
     assert token["secondary_url"] == "https://gadgets.muse.ai/sdk-terms"
     assert pair["command"] == "sudo musegadget pair"
 
 
 def test_guide_never_mentions_running_commands_for_muse():
-    for status in ({"available": False}, {"available": True}):
+    for status in ({"available": False}, {"available": True, "version": CURRENT_VERSION}):
         text = json.dumps(bridge.setup_guide(status, True)).lower()
         for word in ("approv", "execution", "run as"):
             assert word not in text
@@ -294,7 +298,7 @@ def test_a_final_card_only_reply_is_complete(status):
 
 
 def test_changed_token_offers_explicit_repair_instead_of_claiming_setup_is_done():
-    status = {"available": True, "paired": True, "connected": True,
+    status = {"available": True, "version": CURRENT_VERSION, "paired": True, "connected": True,
               "sdk_token_configured": True, "sdk_token_needs_pairing": True}
     guide = bridge.setup_guide(status, True)
     pair = guide["steps"][1]
@@ -307,6 +311,25 @@ def test_old_companion_is_offered_the_bundled_update_before_pairing():
     guide = bridge.setup_guide({"available": True, "version": "0.1.3"}, True)
     assert not guide["complete"]
     assert guide["steps"][0]["id"] == "setup" and "update" in guide["steps"][0]["body"]
+
+
+@pytest.mark.parametrize("version", ["0.1.4", "0.1.6", "", None, "0.1", {"x": 1}])
+def test_outdated_or_unversioned_paired_companion_blocks_chat_and_offers_upgrade(tmp_path, version):
+    path = write_status(tmp_path / "status.json", version=version, paired=True, connected=True)
+    status = bridge.backend_status(path)
+    assert status["available"] is False
+    assert status["state"] == "incompatible"
+    assert status.get("connected") is not True
+
+    snap = bridge.snapshot(path, tmp_path / "no-socket")
+    assert snap["status"]["available"] is False
+    assert snap["setup"]["complete"] is False
+    assert snap["setup"]["steps"][0]["id"] == "setup"
+    assert snap["setup"]["steps"][0]["run"] == bridge.terminal_command(bridge.SETUP_COMMAND)
+    assert "update" in snap["setup"]["steps"][0]["body"]
+
+    with pytest.raises(ValueError, match="update required"):
+        bridge.send("hi", lambda event: None, path, Path("/nonexistent"))
 
 
 # -- Rich replies ----------------------------------------------------------------
@@ -444,9 +467,13 @@ def test_long_replies_are_bounded_after_escaping(status):
     assert len(result["reply"]) <= bridge.MAX_REPLY
 
 
-def test_version_must_be_a_short_string(tmp_path):
-    assert "version" not in bridge.backend_status(write_status(tmp_path / "s.json", version={"x": 1}))
-    assert bridge.backend_status(write_status(tmp_path / "t.json", version="0.1.0"))["version"] == "0.1.0"
+def test_version_must_be_a_valid_semver_meeting_floor(tmp_path):
+    bad = bridge.backend_status(write_status(tmp_path / "s.json", version={"x": 1}))
+    assert bad["available"] is False and "version" not in bad
+    old = bridge.backend_status(write_status(tmp_path / "t.json", version="0.1.0"))
+    assert old["available"] is False and old["state"] == "incompatible" and old["version"] == "0.1.0"
+    ok = bridge.backend_status(write_status(tmp_path / "u.json", version=CURRENT_VERSION))
+    assert ok["available"] is True and ok["version"] == CURRENT_VERSION
 
 
 @pytest.mark.parametrize("url,ok", [
@@ -474,7 +501,8 @@ def test_copied_commands_are_shell_quoted(monkeypatch, tmp_path):
 def test_setup_runs_only_fixed_bundled_commands():
     commands = set()
     for status in ({"available": False}, {"available": False, "state": "offline"},
-                   {"available": True}, {"available": True, "sdk_token_configured": True}):
+                   {"available": True, "version": CURRENT_VERSION},
+                   {"available": True, "version": CURRENT_VERSION, "sdk_token_configured": True}):
         for step in bridge.setup_guide(status, True)["steps"]:
             if step.get("run"):
                 commands.add(step["run"])
@@ -484,7 +512,7 @@ def test_setup_runs_only_fixed_bundled_commands():
 
 
 def test_pair_is_only_offered_once_a_token_exists():
-    token_missing = bridge.setup_guide({"available": True}, True)["steps"][1]
+    token_missing = bridge.setup_guide({"available": True, "version": CURRENT_VERSION}, True)["steps"][1]
     assert token_missing["run"] == "" and token_missing["disabled_hint"]
 
 

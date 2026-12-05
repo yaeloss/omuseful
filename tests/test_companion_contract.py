@@ -44,7 +44,7 @@ def test_released_versions_agree():
         packaged = tomllib.load(file)["project"]["version"]
     assert manifest == packaged == top.__version__ == companion.VERSION
     current = tuple(map(int, manifest.split(".")))
-    assert current >= bridge.MIN_COMPANION_VERSION
+    assert current == bridge.MIN_COMPANION_VERSION
 
 
 def test_bridge_message_fits_companion_request_limit():

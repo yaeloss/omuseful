@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import quote
 
-from musegadget.muse_api import user_agent
+from musegadget.muse_api import is_trusted_noise_host, user_agent
 from musegadget.noise import Header, NoiseTransport, NoiseXXInitiator
 
 log = logging.getLogger(__name__)
@@ -147,6 +147,22 @@ def noise_url(noise_host: str, vm_id: str) -> str:
     return f"wss://{noise_host}{NOISE_PATH}?vm_id={quote(vm_id, safe=_URI_COMPONENT_SAFE)}"
 
 
+def _no_redirect_connect(connect_cls, url: str, **kwargs):
+    """Open a WebSocket without following HTTP 3xx redirects.
+
+    websockets follows cross-origin 3xx redirects by default (stripping
+    Authorization), which would run an unauthenticated Noise XX handshake
+    against an unintended peer. Refuse all redirects instead.
+    """
+    if isinstance(connect_cls, type):
+        class _NoRedirectConnect(connect_cls):
+            def process_redirect(self, exc: Exception) -> Exception:
+                return exc
+
+        return _NoRedirectConnect(url, **kwargs)
+    return connect_cls(url, **kwargs)
+
+
 class LinkSession:
     def __init__(
         self,
@@ -207,16 +223,31 @@ class LinkSession:
 
     # -- Connection setup -----------------------------------------------------
 
+    def _validate_destination(self, uri) -> None:
+        if (
+            not uri.secure
+            or not is_trusted_noise_host(uri.host)
+            or uri.port != 443
+            or uri.username is not None
+            or uri.password is not None
+        ):
+            raise ConnectionError("untrusted Noise WebSocket destination")
+
     async def _open(self):
         connect = self._connect
         headers = {"Authorization": f"Bearer {self._token}"}
         if connect is not None:
             return await connect(self._url, headers)
-        from websockets.asyncio.client import connect
+        from websockets.asyncio.client import connect as ws_connect
         from websockets.exceptions import InvalidStatus
+        from websockets.uri import parse_uri
+
+        expected = parse_uri(self._url)
+        self._validate_destination(expected)
 
         try:
-            return await connect(
+            ws = await _no_redirect_connect(
+                ws_connect,
                 self._url,
                 additional_headers=headers,
                 user_agent_header=user_agent(),
@@ -233,6 +264,14 @@ class LinkSession:
             if status in (401, 403):
                 raise _UpgradeRejected(status) from None
             raise
+
+        if isinstance(ws_connect, type):
+            actual = getattr(getattr(ws, "protocol", None), "uri", None)
+            status = getattr(getattr(ws, "response", None), "status_code", None)
+            if actual != expected or status != 101:
+                await ws.close()
+                raise ConnectionError("Noise WebSocket connected to an unexpected destination")
+        return ws
 
     async def _handshake(self, ws) -> NoiseTransport:
         initiator = NoiseXXInitiator()
@@ -392,7 +431,7 @@ class LinkSession:
     async def _send_frames(self, frames) -> None:
         async with self._send_lock:
             for frame in frames:
-                await self._ws.send(frame)
+                await asyncio.wait_for(self._ws.send(frame), PING_INTERVAL_S)
 
     # -- Receiving ------------------------------------------------------------
 
@@ -445,18 +484,24 @@ class LinkSession:
             log.warning("the Muse removed this device")
             return Outcome.UNPAIRED
         if message.get("method") == "link.invoke":
-            task = asyncio.ensure_future(self._invoke(message))
+            invoke_id = message.get("id")
+            if not isinstance(invoke_id, str) or not invoke_id or len(invoke_id) > 256:
+                return None
+            if len(self._tasks) >= MAX_CONCURRENT_INVOKES:
+                log.warning("dropping excess link.invoke (%d in flight)", len(self._tasks))
+                return None
+            raw_command = message.get("command")
+            command = raw_command[:256] if isinstance(raw_command, str) else ""
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            timeout_ms = message.get("timeout_ms") or None
+            task = asyncio.ensure_future(
+                self._invoke(invoke_id, command, params, timeout_ms)
+            )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         return None
 
-    async def _invoke(self, message: dict) -> None:
-        invoke_id = message.get("id")
-        command = message.get("command") or ""
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
-        timeout_ms = message.get("timeout_ms") or None
-        if not invoke_id:
-            return
+    async def _invoke(self, invoke_id, command: str, params: dict, timeout_ms) -> None:
         shown = printable(command)
         log.info("invoke %s", shown)
         async with self._invokes:
@@ -466,7 +511,10 @@ class LinkSession:
             )
             log.info("%s %s in %d ms", shown, describe_result(result),
                      (time.monotonic() - started) * 1000)
-        await self.send({"method": "link.result", "id": invoke_id, **result})
+        try:
+            await self.send({"method": "link.result", "id": invoke_id, **result})
+        except Exception as exc:
+            log.warning("could not send link.result for %s: %s", shown, exc)
 
 
 def printable(text: str) -> str:

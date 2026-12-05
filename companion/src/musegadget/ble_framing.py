@@ -60,6 +60,9 @@ class ChunkAssembler:
     def feed(self, packet: bytes) -> bytes | None:
         """Add one write; returns a complete message once one is available."""
         if len(packet) < HEADER_BYTES or packet[0] != CHUNK_MAGIC:
+            if len(packet) > self._max_bytes:
+                self.reset()
+                return None
             return bytes(packet)
         index, total, fragment = packet[1], packet[2], packet[HEADER_BYTES:]
         if total == 0:
